@@ -174,13 +174,13 @@ WATSONX_REQUEST_GAP_SECONDS              = _get_non_negative_float_env('WATSONX_
 try:
     WATSONX_MAX_WORKERS = max(1, int(os.getenv('WATSONX_MAX_WORKERS', '1')))
 except ValueError:
-    WATSONX_MAX_WORKERS = 1
+    WATSONX_MAX_WORKERS = 4
 
 try:
     WATSONX_TOKEN_CACHE_SECONDS = max(60, int(os.getenv('WATSONX_TOKEN_CACHE_SECONDS', '3300')))
 except ValueError:
     WATSONX_TOKEN_CACHE_SECONDS = 3300
-
+#commnet
 try:
     SALESFORCE_TOKEN_CACHE_SECONDS = max(60, int(os.getenv('SALESFORCE_TOKEN_CACHE_SECONDS', '3300')))
 except ValueError:
@@ -221,9 +221,9 @@ except ValueError:
     COS_FILE_CACHE_TTL_SECONDS = 300
 
 try:
-    BATCH_PUSH_LIMIT = max(1, int(os.getenv('BATCH_PUSH_LIMIT', '500')))
+    BATCH_PUSH_LIMIT = max(1, int(os.getenv('BATCH_PUSH_LIMIT', '400')))
 except ValueError:
-    BATCH_PUSH_LIMIT = 500
+    BATCH_PUSH_LIMIT = 400
 
 VERIFY_SSL_CERTIFICATES = os.getenv('VERIFY_SSL_CERTIFICATES', 'true').lower() in ('true', '1', 'yes')
 
@@ -254,6 +254,21 @@ def _normalize_string(value):
     if isinstance(value, (int, float)):
         return str(value).strip()
     return None
+
+
+def normalize_monitor_ucid(value):
+    normalized = _normalize_string(value)
+    if normalized is None:
+        return None
+    normalized = str(normalized).strip()
+    return normalized or None
+
+
+def canonicalize_monitor_ucid(value):
+    normalized = normalize_monitor_ucid(value)
+    if normalized is None:
+        return None
+    return normalized.lower()
 
 
 def _get_presto_port():
@@ -468,6 +483,11 @@ def normalize_salesforce_id(value, allowed_prefixes=None):
     return sf_id
 
 
+def _normalize_salesforce_id(value, allowed_prefixes=None):
+    """Backward-compatible private alias for Salesforce ID normalization."""
+    return normalize_salesforce_id(value, allowed_prefixes)
+
+
 def _first_valid_salesforce_id(values, expected_prefixes):
     for value in values:
         sf_id = _normalize_salesforce_id(value, expected_prefixes)
@@ -621,6 +641,22 @@ def extract_salesforce_link_ids(data):
         logger.warning(f"[LINK EXTRACT] All candidates - Opp: {opportunity_candidates}, Lead: {lead_candidates}")
     
     return opportunity_id, lead_id
+
+def _extract_salesforce_link_ids(data):
+    """Backward-compatible alias for the public Salesforce link extractor."""
+    return extract_salesforce_link_ids(data)
+
+
+def describe_cos_date_window():
+    """Return a readable description of the current COS date filter window."""
+    window_start, window_end = get_current_month_window()
+    return f"{window_start.date().isoformat()} to {window_end.date().isoformat()} UTC"
+
+
+def _describe_cos_date_window():
+    """Backward-compatible alias for the COS date window description."""
+    return describe_cos_date_window()
+
 
 def extract_uui_from_payload(json_data):
     """
@@ -1003,6 +1039,30 @@ def enrich_response_with_lead_opportunity(response, json_data):
     return response
 
 
+def lookup_lead_opportunity_tags(json_data):
+    """Return only Presto-confirmed Lead or Opportunity tags for a source record."""
+    presto_data = query_lead_opportunity_from_presto(
+        extract_uui_from_payload(json_data), json_data
+    )
+    return {
+        record_type: record
+        for record_type, record in presto_data.items()
+        if record_type in ("lead", "opportunity")
+        and isinstance(record, dict)
+        and record.get("tagged_id")
+        and record.get("rows")
+    }
+
+
+def has_lead_opportunity_tag(tagged_records):
+    return any(
+        isinstance(tagged_records.get(record_type), dict)
+        and tagged_records[record_type].get("tagged_id")
+        and tagged_records[record_type].get("rows")
+        for record_type in ("lead", "opportunity")
+    )
+
+
 # ============================================================
 # FLASK APP  (single definition)
 # ============================================================
@@ -1087,6 +1147,8 @@ watsonx_token_lock     = Lock()
 watsonx_token_cache    = {'access_token': None, 'expires_at': 0.0}
 salesforce_token_lock  = Lock()
 salesforce_token_cache = {'access_token': None, 'expires_at': 0.0}
+dns_retry_queue        = deque()  # Files that failed due to DNS errors and need retry
+dns_retry_lock         = Lock()
 
 
 class BatchPauseRequested(Exception):
@@ -1094,6 +1156,10 @@ class BatchPauseRequested(Exception):
 
 
 class BatchCancelRequested(Exception):
+    pass
+
+
+class UntaggedRecordSkipped(Exception):
     pass
 
 
@@ -1222,11 +1288,9 @@ def _check_batch_pause(file_key=None, stage=None):
         file_label = file_key or "unknown file"
         stage_label = f" during {stage}" if stage else ""
         raise BatchCancelRequested(f"Cancel requested for {file_label}{stage_label}")
-    if not PAUSE_PROCESSING:
-        return
-    file_label = file_key or "unknown file"
-    stage_label = f" during {stage}" if stage else ""
-    raise BatchPauseRequested(f"Pause requested for {file_label}{stage_label}")
+    # Pause is graceful: stop scheduling new files, but let any file that has
+    # already started finish transcription, enrichment, and Salesforce push.
+    return
 
 
 def _start_batch_thread(max_workers=4, batch_size=100):
@@ -1247,18 +1311,36 @@ def _start_batch_thread(max_workers=4, batch_size=100):
         return True
 
 
-def save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_ucids, current_batch_start, total_files):
+def save_batch_state(
+    processed_files,
+    failed_files,
+    pushed_files,
+    pushed_monitor_ucids,
+    current_batch_start,
+    total_files,
+    dns_retry_queue_items=None,
+    skipped_files=None
+):
+    canonical_monitor_ucids = {canonicalize_monitor_ucid(v) for v in (pushed_monitor_ucids or []) if canonicalize_monitor_ucid(v)}
     state = {
         'processed_files': list(processed_files),
         'failed_files': failed_files,
+        'skipped_files': list(skipped_files or []),
         'pushed_files': list(pushed_files),
-        'pushed_monitor_ucids': list(pushed_monitor_ucids or []),
+        'pushed_monitor_ucids': list(canonical_monitor_ucids),
+        'dns_retry_queue': list(dns_retry_queue_items or []),
         'current_batch_start': current_batch_start,
         'total_files': total_files,
         'timestamp': datetime.now().isoformat()
     }
     try:
         with state_file_lock:
+            if skipped_files is None:
+                previous_state = _load_json_file(STATE_FILE, default={}) or {}
+                state['skipped_files'] = [
+                    entry for entry in previous_state.get('skipped_files', [])
+                    if isinstance(entry, dict) and entry.get('file') in processed_files
+                ]
             _atomic_write_json(STATE_FILE, state)
         logger.info(f"Saved batch state to {STATE_FILE}")
     except Exception as e:
@@ -1268,26 +1350,30 @@ def save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor
 def load_batch_state(log_loaded=True):
     if not os.path.exists(STATE_FILE):
         logger.debug("No batch state file found, starting fresh")
-        return set(), [], set(), set(), 0, 0
+        return set(), [], set(), set(), 0, 0, [], []
     try:
         with state_file_lock:
             state = _load_json_file(STATE_FILE, default={}) or {}
         processed_files      = set(state.get('processed_files', []))
         failed_files         = state.get('failed_files', [])
+        skipped_files        = state.get('skipped_files', [])
         pushed_files         = set(state.get('pushed_files', []))
-        pushed_monitor_ucids = set(state.get('pushed_monitor_ucids', []))
+        pushed_monitor_ucids = {canonicalize_monitor_ucid(v) for v in state.get('pushed_monitor_ucids', []) if canonicalize_monitor_ucid(v)}
+        dns_retry_queue_items = state.get('dns_retry_queue', [])
         current_batch_start  = state.get('current_batch_start', 0)
         total_files          = state.get('total_files', 0)
         if log_loaded:
             logger.info(
                 f"Loaded batch state: {len(processed_files)} processed, "
                 f"{len(pushed_files)} pushed, {len(failed_files)} failed, "
-                f"{len(pushed_monitor_ucids)} monitorUCID entries"
+                f"{len(skipped_files)} skipped, "
+                f"{len(pushed_monitor_ucids)} monitorUCID entries, "
+                f"{len(dns_retry_queue_items)} DNS retry items"
             )
-        return processed_files, failed_files, pushed_files, pushed_monitor_ucids, current_batch_start, total_files
+        return processed_files, failed_files, pushed_files, pushed_monitor_ucids, current_batch_start, total_files, dns_retry_queue_items, skipped_files
     except Exception as e:
         logger.error(f"Failed to load batch state: {e}")
-        return set(), [], set(), set(), 0, 0
+        return set(), [], set(), set(), 0, 0, [], []
 
 
 def sync_pushed_file_registry(pushed_files, pushed_monitor_ucids=None):
@@ -1297,33 +1383,35 @@ def sync_pushed_file_registry(pushed_files, pushed_monitor_ucids=None):
             pushed_file_registry = set()
         pushed_file_registry.update(pushed_files or set())
         if pushed_monitor_ucids is not None:
+            canonical_monitor_ucids = {canonicalize_monitor_ucid(v) for v in (pushed_monitor_ucids or set()) if canonicalize_monitor_ucid(v)}
             if pushed_monitor_registry is None:
                 pushed_monitor_registry = set()
-            pushed_monitor_registry.update(pushed_monitor_ucids or set())
+            pushed_monitor_registry.update(canonical_monitor_ucids)
 
 
 def reserve_push_attempt(file_key, monitor_ucid=None):
     global pushed_file_registry, pushed_monitor_registry
     with push_dedupe_lock:
         if pushed_file_registry is None or pushed_monitor_registry is None:
-            _, _, pushed_files, pushed_monitor_ucids, _, _ = load_batch_state()
+            _, _, pushed_files, pushed_monitor_ucids, _, _, _, _ = load_batch_state()
             if pushed_file_registry is None:
                 pushed_file_registry = set(pushed_files)
             if pushed_monitor_registry is None:
-                pushed_monitor_registry = set(pushed_monitor_ucids)
+                pushed_monitor_registry = {canonicalize_monitor_ucid(v) for v in pushed_monitor_ucids if canonicalize_monitor_ucid(v)}
 
+        canonical_monitor_ucid = canonicalize_monitor_ucid(monitor_ucid)
         if file_key in pushed_file_registry:
             return 'already_pushed'
-        if monitor_ucid and monitor_ucid in pushed_monitor_registry:
+        if canonical_monitor_ucid and canonical_monitor_ucid in pushed_monitor_registry:
             return 'already_pushed'
         if file_key in push_in_progress:
             return 'push_in_progress'
-        if monitor_ucid and monitor_ucid in push_in_progress_monitor_ucids:
+        if canonical_monitor_ucid and canonical_monitor_ucid in push_in_progress_monitor_ucids:
             return 'push_in_progress'
 
         push_in_progress.add(file_key)
-        if monitor_ucid:
-            push_in_progress_monitor_ucids.add(monitor_ucid)
+        if canonical_monitor_ucid:
+            push_in_progress_monitor_ucids.add(canonical_monitor_ucid)
         return 'reserved'
 
 
@@ -1331,16 +1419,17 @@ def release_push_attempt(file_key, success=False, monitor_ucid=None):
     global pushed_file_registry, pushed_monitor_registry
     with push_dedupe_lock:
         push_in_progress.discard(file_key)
-        if monitor_ucid:
-            push_in_progress_monitor_ucids.discard(monitor_ucid)
+        canonical_monitor_ucid = canonicalize_monitor_ucid(monitor_ucid)
+        if canonical_monitor_ucid:
+            push_in_progress_monitor_ucids.discard(canonical_monitor_ucid)
         if success:
             if pushed_file_registry is None:
                 pushed_file_registry = set()
             pushed_file_registry.add(file_key)
-            if monitor_ucid:
+            if canonical_monitor_ucid:
                 if pushed_monitor_registry is None:
                     pushed_monitor_registry = set()
-                pushed_monitor_registry.add(monitor_ucid)
+                pushed_monitor_registry.add(canonical_monitor_ucid)
 
 
 def persist_pushed_file(file_key, monitor_ucid=None):
@@ -1351,17 +1440,23 @@ def persist_pushed_file(file_key, monitor_ucid=None):
             pushed_files         = set(state.get('pushed_files', []))
             pushed_monitor_ucids = set(state.get('pushed_monitor_ucids', []))
             failed_files         = state.get('failed_files', [])
+            skipped_files        = [
+                entry for entry in state.get('skipped_files', [])
+                if not isinstance(entry, dict) or entry.get('file') != file_key
+            ]
             current_batch_start  = state.get('current_batch_start', 0)
             total_files          = state.get('total_files', 0)
 
             processed_files.add(file_key)
             pushed_files.add(file_key)
-            if monitor_ucid:
-                pushed_monitor_ucids.add(monitor_ucid)
+            canonical_monitor_ucid = canonicalize_monitor_ucid(monitor_ucid)
+            if canonical_monitor_ucid:
+                pushed_monitor_ucids.add(canonical_monitor_ucid)
 
             _atomic_write_json(STATE_FILE, {
                 'processed_files': list(processed_files),
                 'failed_files': failed_files,
+                'skipped_files': skipped_files,
                 'pushed_files': list(pushed_files),
                 'pushed_monitor_ucids': list(pushed_monitor_ucids),
                 'current_batch_start': current_batch_start,
@@ -1381,6 +1476,10 @@ def persist_processed_file(file_key, errors=None, pushed=False, monitor_ucid=Non
             pushed_files         = set(state.get('pushed_files', []))
             pushed_monitor_ucids = set(state.get('pushed_monitor_ucids', []))
             failed_files         = state.get('failed_files', [])
+            skipped_files        = [
+                entry for entry in state.get('skipped_files', [])
+                if not isinstance(entry, dict) or entry.get('file') != file_key
+            ]
             current_batch_start  = state.get('current_batch_start', 0)
             total_files          = state.get('total_files', 0)
 
@@ -1389,14 +1488,16 @@ def persist_processed_file(file_key, errors=None, pushed=False, monitor_ucid=Non
 
             if pushed:
                 pushed_files.add(file_key)
-                if monitor_ucid:
-                    pushed_monitor_ucids.add(monitor_ucid)
+                canonical_monitor_ucid = canonicalize_monitor_ucid(monitor_ucid)
+                if canonical_monitor_ucid:
+                    pushed_monitor_ucids.add(canonical_monitor_ucid)
             elif errors:
                 failed_files.append((file_key, errors))
 
             _atomic_write_json(STATE_FILE, {
                 'processed_files': list(processed_files),
                 'failed_files': failed_files,
+                'skipped_files': skipped_files,
                 'pushed_files': list(pushed_files),
                 'pushed_monitor_ucids': list(pushed_monitor_ucids),
                 'current_batch_start': current_batch_start,
@@ -1405,17 +1506,44 @@ def persist_processed_file(file_key, errors=None, pushed=False, monitor_ucid=Non
             })
 
         if pushed:
-            sync_pushed_file_registry({file_key}, {monitor_ucid} if monitor_ucid else None)
+            sync_pushed_file_registry({file_key}, {canonicalize_monitor_ucid(monitor_ucid)} if canonicalize_monitor_ucid(monitor_ucid) else None)
     except Exception as e:
         logger.error(f"Failed to persist processed file {file_key}: {e}")
 
 
-def filter_batch_state_to_current_window(processed_files, failed_files, pushed_files, allowed_files):
+def persist_skipped_file(file_key, reason):
+    try:
+        with state_file_lock:
+            state = _load_json_file(STATE_FILE, default={}) or {}
+            processed_files = set(state.get('processed_files', []))
+            failed_files = [entry for entry in state.get('failed_files', []) if entry and entry[0] != file_key]
+            skipped_files = [
+                entry for entry in state.get('skipped_files', [])
+                if not isinstance(entry, dict) or entry.get('file') != file_key
+            ]
+            processed_files.add(file_key)
+            skipped_files.append({'file': file_key, 'reason': reason})
+            state.update({
+                'processed_files': list(processed_files),
+                'failed_files': failed_files,
+                'skipped_files': skipped_files,
+                'timestamp': datetime.now().isoformat()
+            })
+            _atomic_write_json(STATE_FILE, state)
+    except Exception as e:
+        logger.error(f"Failed to persist skipped file {file_key}: {e}")
+
+
+def filter_batch_state_to_current_window(processed_files, failed_files, pushed_files, skipped_files, allowed_files):
     allowed_file_set  = set(allowed_files or [])
     filtered_processed = set(processed_files or set()) & allowed_file_set
     filtered_pushed    = set(pushed_files or set()) & allowed_file_set
     filtered_failed    = [e for e in (failed_files or []) if e and e[0] in allowed_file_set]
-    return filtered_processed, filtered_failed, filtered_pushed
+    filtered_skipped   = [
+        entry for entry in (skipped_files or [])
+        if isinstance(entry, dict) and entry.get('file') in allowed_file_set
+    ]
+    return filtered_processed, filtered_failed, filtered_pushed, filtered_skipped
 
 
 def is_file_key_in_current_window(file_key):
@@ -1424,7 +1552,7 @@ def is_file_key_in_current_window(file_key):
 
 def get_current_month_window():
     window_start = datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
-    window_end = datetime(2026, 6, 30, 23, 59, 59, tzinfo=timezone.utc)
+    window_end = datetime(2025, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
     return window_start, window_end
 
 
@@ -1546,13 +1674,14 @@ def parse_call_duration(duration_str):
 
 def get_monitor_ucid(json_data):
     data = json_data or {}
-    return (
+    monitor_ucid = (
         data.get('monitor_ucid')
         or data.get('monitorUCID')
         or data.get('monitorUcid__c')
         or data.get('MonitorUCID')
-        or 'Unknown'
     )
+    normalized = normalize_monitor_ucid(monitor_ucid)
+    return normalized or 'Unknown'
 
 
 def get_uui(json_data):
@@ -2852,8 +2981,16 @@ def build_salesforce_compatible_payload(data):
     """Return payload with flat Salesforce fields; preserves already-flat files."""
     payload = dict(data or {})
 
-    if 'monitorUCID' in payload:
-        payload['monitorUcid__c'] = payload.get('monitorUCID')
+    monitor_ucid = normalize_monitor_ucid(
+        payload.get('monitorUcid__c')
+        or payload.get('monitorUCID')
+        or payload.get('monitorUcid')
+        or payload.get('monitor_ucid')
+    )
+    if monitor_ucid:
+        payload['monitorUcid__c'] = monitor_ucid
+    for alias in ('monitorUCID', 'monitorUcid', 'monitor_ucid'):
+        payload.pop(alias, None)
 
     transcript_block = payload.get('call_transcription') or {}
     transcript_text = ''
@@ -3074,11 +3211,40 @@ def is_missing_audio_placeholder_payload(payload):
     )
 
 
+def is_missing_audio_payload(payload):
+    payload = payload or {}
+    if is_missing_audio_placeholder_payload(payload):
+        return True
+
+    transcript_block = payload.get("call_transcription") or {}
+    transcript_text = payload.get("Separated_Transcript__c") or payload.get("Transcript__c") or ""
+    if isinstance(transcript_block, dict):
+        transcript_text = (
+            transcript_block.get("separated_transcript")
+            or transcript_block.get("separatedTranscript")
+            or transcript_block.get("raw_transcript")
+            or transcript_block.get("rawTranscript")
+            or transcript_text
+        )
+    elif isinstance(transcript_block, str):
+        transcript_text = transcript_block
+
+    return str(transcript_text).strip() == MISSING_AUDIO_TRANSCRIPT
+
 # ============================================================
 # JSON OUTPUT BUILDER
 # ============================================================
 
-def create_json_output(file_key, transcript, insights, callquality, separated, customer_details, call_to_action=None):
+def create_json_output(
+    file_key,
+    transcript,
+    insights,
+    callquality,
+    separated,
+    customer_details,
+    call_to_action=None,
+    tagged_records=None
+):
     logger.info(f"Processing insights: {insights!r}")
     json_data = get_json_from_cos(COS_BUCKET, file_key)
 
@@ -3096,7 +3262,11 @@ def create_json_output(file_key, transcript, insights, callquality, separated, c
         )
 
         logger.info(f"[CREATE_JSON] COS JSON keys for enrichment: {list((json_data or {}).keys())}")
-        output_data = enrich_response_with_lead_opportunity(initial_output, json_data)
+        if tagged_records is None:
+            output_data = enrich_response_with_lead_opportunity(initial_output, json_data)
+        else:
+            output_data = dict(initial_output)
+            output_data.update(tagged_records)
         
         logger.info(f"[CREATE_JSON] Full output keys: {list(output_data.keys())}")
         json_str    = json.dumps(output_data, indent=2, ensure_ascii=False)
@@ -3120,7 +3290,11 @@ def create_json_output(file_key, transcript, insights, callquality, separated, c
 # AUDIO PROCESSING PIPELINE
 # ============================================================
 
-def process_audio_with_assisto(filename, apikey, json_data):
+_ASSISTO_SSL_MAX_RETRIES = 3
+_ASSISTO_SSL_RETRY_WAIT  = 5  # seconds
+
+
+def process_audio_with_assisto(filename, apikey, json_data, _ssl_attempt=1):
     try:
         with open(filename, 'rb') as audio_file:
             language      = (json_data or {}).get('language') or ASSISTO_LANGUAGE or 'hi'
@@ -3153,7 +3327,16 @@ def process_audio_with_assisto(filename, apikey, json_data):
             try:
                 response = sess.post(ASSISTO_API_URL, headers=headers, files=files, data=data, timeout=(30, 600))
             except requests.exceptions.SSLError as e:
-                logger.warning(f"Assisto SSL error: {e}")
+                if _ssl_attempt <= _ASSISTO_SSL_MAX_RETRIES:
+                    logger.warning(
+                        f"Assisto SSL error (attempt {_ssl_attempt}/{_ASSISTO_SSL_MAX_RETRIES}), "
+                        f"retrying in {_ASSISTO_SSL_RETRY_WAIT}s: {e}"
+                    )
+                    time.sleep(_ASSISTO_SSL_RETRY_WAIT)
+                    return process_audio_with_assisto(
+                        filename, apikey, json_data, _ssl_attempt=_ssl_attempt + 1
+                    )
+                logger.error(f"Assisto SSL error after {_ASSISTO_SSL_MAX_RETRIES} retries: {e}")
                 raise
 
             if response.status_code == 200:
@@ -3190,7 +3373,7 @@ def process_audio_with_assisto(filename, apikey, json_data):
         return {"status": "error", "response": f"Unexpected error: {str(e)}"}
 
 
-def process_audio_from_cos(file_key):
+def process_audio_from_cos(file_key, tagged_records=None):
     errors = []
     filename = None
     if has_request_context():
@@ -3213,13 +3396,20 @@ def process_audio_from_cos(file_key):
             errors.append("Failed to retrieve or parse JSON data.")
             return errors, None, None, None, None, None, None
 
+        if tagged_records is None:
+            tagged_records = lookup_lead_opportunity_tags(json_data)
+        if not has_lead_opportunity_tag(tagged_records):
+            raise UntaggedRecordSkipped(
+                "No matching Lead or Opportunity record found in the configured Presto report."
+            )
+
         audio_url    = json_data.get('AudioFile', '').strip()
         monitor_ucid = get_monitor_ucid(json_data)
 
         if not audio_url or not urllib.parse.urlparse(audio_url).scheme:
             logger.info(f"File {file_key} has no valid AudioFile URL")
             transcript = "No audio URL is available"
-            create_json_output(file_key, transcript, ["Not processed due to missing URL", "Unknown"], "Not processed due to missing URL", transcript, None, None)
+            create_json_output(file_key, transcript, ["Not processed due to missing URL", "Unknown"], "Not processed due to missing URL", transcript, None, None, tagged_records=tagged_records)
             return errors, transcript, ["Not processed due to missing URL", "Unknown"], "Not processed due to missing URL", transcript, None, None
 
         duration_str     = json_data.get('CallDuration', '00:00:00')
@@ -3228,7 +3418,7 @@ def process_audio_from_cos(file_key):
         if duration_seconds <= 15:
             logger.info(f"File {file_key} has duration <= 15 seconds ({duration_seconds}s)")
             transcript = "Call is less than 15 sec"
-            create_json_output(file_key, transcript, ["Not processed due to short duration", "Unknown"], "Not processed due to short duration", transcript, None, None)
+            create_json_output(file_key, transcript, ["Not processed due to short duration", "Unknown"], "Not processed due to short duration", transcript, None, None, tagged_records=tagged_records)
             return errors, transcript, ["Not processed due to short duration", "Unknown"], "Not processed due to short duration", transcript, None, None
 
         logger.info(f"Downloading audio from {audio_url}")
@@ -3268,9 +3458,22 @@ def process_audio_from_cos(file_key):
         logger.info(f"Customer details: {customer_details}")
         logger.info(f"Call to action: {call_to_action}")
 
-        create_json_output(file_key, transcript, insights, callquality, separated_transcript, customer_details, call_to_action)
+        create_json_output(
+            file_key,
+            transcript,
+            insights,
+            callquality,
+            separated_transcript,
+            customer_details,
+            call_to_action,
+            tagged_records=tagged_records
+        )
         return errors, separated_transcript, insights, callquality, transcript, customer_details, call_to_action
 
+    except BatchCancelRequested:
+        raise
+    except UntaggedRecordSkipped:
+        raise
     except Exception as e:
         logger.error(f"Unexpected error in process_audio_from_cos: {e}")
         errors.append(f"Error processing {file_key}: {e}")
@@ -3298,32 +3501,47 @@ def access_token():
 
     headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
     data    = {"grant_type": "urn:ibm:params:oauth:grant-type:apikey", "apikey": WATSONX_API_KEY}
-    try:
-        sess = requests.Session()
-        retries = Retry(
-            total=10, connect=5, read=5, backoff_factor=5,
-            status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["POST"], raise_on_status=False
-        )
-        adapter = HTTPAdapter(max_retries=retries, pool_connections=1, pool_maxsize=1, pool_block=False)
-        sess.mount('https://', adapter)
-        sess.mount('http://', adapter)
-        if proxies:
-            sess.proxies.update(proxies)
-        sess.headers.update({'Connection': 'close', 'User-Agent': 'call-analysis-app/1.0'})
-        response = sess.post(
-            WATSONX_AUTH_URL, headers=headers, data=data,
-            timeout=(WATSONX_AUTH_CONNECT_TIMEOUT_SECONDS, WATSONX_AUTH_READ_TIMEOUT_SECONDS)
-        )
-        response.raise_for_status()
-        token = response.json()['access_token']
-        with watsonx_token_lock:
-            watsonx_token_cache['access_token'] = token
-            watsonx_token_cache['expires_at']   = time.time() + WATSONX_TOKEN_CACHE_SECONDS
-        return token
-    except requests.RequestException as e:
-        logger.error(f"Failed to get WatsonX access token: {e}")
-        raise
+
+    _ibm_ssl_max_retries = 3
+    _ibm_ssl_retry_wait  = 5  # seconds
+
+    for _attempt in range(1, _ibm_ssl_max_retries + 2):  # up to max_retries+1 attempts total
+        try:
+            sess = requests.Session()
+            retries = Retry(
+                total=10, connect=5, read=5, backoff_factor=5,
+                status_forcelist=[429, 500, 502, 503, 504],
+                allowed_methods=["POST"], raise_on_status=False
+            )
+            adapter = HTTPAdapter(max_retries=retries, pool_connections=1, pool_maxsize=1, pool_block=False)
+            sess.mount('https://', adapter)
+            sess.mount('http://', adapter)
+            if proxies:
+                sess.proxies.update(proxies)
+            sess.headers.update({'Connection': 'close', 'User-Agent': 'call-analysis-app/1.0'})
+            response = sess.post(
+                WATSONX_AUTH_URL, headers=headers, data=data,
+                timeout=(WATSONX_AUTH_CONNECT_TIMEOUT_SECONDS, WATSONX_AUTH_READ_TIMEOUT_SECONDS)
+            )
+            response.raise_for_status()
+            token = response.json()['access_token']
+            with watsonx_token_lock:
+                watsonx_token_cache['access_token'] = token
+                watsonx_token_cache['expires_at']   = time.time() + WATSONX_TOKEN_CACHE_SECONDS
+            return token
+        except requests.exceptions.SSLError as e:
+            if _attempt <= _ibm_ssl_max_retries:
+                logger.warning(
+                    f"IBM IAM SSL error (attempt {_attempt}/{_ibm_ssl_max_retries}), "
+                    f"retrying in {_ibm_ssl_retry_wait}s: {e}"
+                )
+                time.sleep(_ibm_ssl_retry_wait)
+                continue
+            logger.error(f"IBM IAM SSL error after {_ibm_ssl_max_retries} retries: {e}")
+            raise
+        except requests.RequestException as e:
+            logger.error(f"Failed to get WatsonX access token: {e}")
+            raise
 
 
 def create_watsonx_session():
@@ -3771,7 +3989,7 @@ def process_chunk_getinsights(chunk, chunk_index, total_chunks):
         The sentiment must be exactly one word: "Positive", "Negative", or "Neutral".
         Output format:
         Insights Summary: insight summary...
-        Sentiment: [Positive|Negative|Neutral]
+        Sentiment: [Positive|Negative|Neutral|Enquiry]
         Transcript:
         {chunk or 'No transcription available'}
         """,
@@ -4028,6 +4246,25 @@ def GetCallToAction(trans):
 # SALESFORCE TOKEN + PUSH
 # ============================================================
 
+def get_salesforce_instance_base_url(api_url=None):
+    """Normalize a Salesforce API URL to the instance root, not the Apex REST endpoint path."""
+    raw_url = (api_url or SALESFORCE_API_URL or '').strip()
+    if not raw_url:
+        return raw_url
+
+    parsed = urlparse(raw_url)
+    if not parsed.scheme or not parsed.netloc:
+        return raw_url.rstrip('/')
+
+    path = parsed.path.rstrip('/')
+    for marker in ('/services/data', '/services/apexrest', '/services'):
+        if marker in path:
+            path = path.split(marker, 1)[0]
+            break
+
+    return f"{parsed.scheme}://{parsed.netloc}{path}".rstrip('/')
+
+
 def get_salesforce_access_token():
     now = time.time()
     with salesforce_token_lock:
@@ -4081,34 +4318,58 @@ def get_salesforce_access_token():
     raise last_error
 
 
+class SalesforceDuplicateCheckError(RuntimeError):
+    """Raised when Salesforce cannot reliably confirm whether a UCID exists."""
+
+
 def check_duplicate_in_salesforce(monitor_ucid, token):
     """Check Salesforce if a record with this monitorUcid__c already exists."""
-    monitor_ucid = str(monitor_ucid or '').strip()
+    monitor_ucid = normalize_monitor_ucid(monitor_ucid)
     if not monitor_ucid or monitor_ucid == "Unknown":
         return False, None
 
     try:
-        # Parse base URL from SALESFORCE_API_URL
-        base_url = SALESFORCE_API_URL
-        if "/services/data/" in base_url:
-            base_url = base_url.split("/services/data/")[0]
-        
-        # SOQL query to find existing record
-        soql = f"SELECT Id FROM Call_Transcript__c WHERE monitorUcid__c = '{_escape_soql_string(monitor_ucid)}' LIMIT 1"
+        # Parse base URL from SALESFORCE_API_URL and strip any Apex REST suffix.
+        base_url = get_salesforce_instance_base_url(SALESFORCE_API_URL)
+
+        # SOQL text comparisons are case-insensitive; escape user data as a literal.
+        normalized = canonicalize_monitor_ucid(monitor_ucid)
+        escaped_ucid = normalized.replace("\\", "\\\\").replace("'", "\\'")
+        soql = (
+            "SELECT Id, monitorUcid__c FROM Call_Transcript__c "
+            f"WHERE monitorUcid__c = '{escaped_ucid}' LIMIT 1"
+        )
         query_url = f"{base_url}/services/data/v58.0/query?q={requests.utils.quote(soql)}"
         
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         response = requests.get(query_url, headers=headers, timeout=(30, 60))
         
-        if response.status_code == 200:
-            response_json = response.json()
-            if response_json.get('totalSize', 0) > 0:
-                return True, response_json.get('records', [{}])[0].get('Id')
-        
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Salesforce duplicate query returned HTTP {response.status_code}: "
+                f"{(response.text or '')[:300]}"
+            )
+
+        response_json = response.json()
+        if not isinstance(response_json, dict):
+            raise ValueError("Salesforce duplicate query returned a non-object response")
+        total_size = response_json.get('totalSize')
+        records = response_json.get('records')
+        if (
+            not isinstance(total_size, int)
+            or total_size < 0
+            or not isinstance(records, list)
+            or (total_size > 0 and (not records or not isinstance(records[0], dict)))
+        ):
+            raise ValueError("Salesforce duplicate query returned an invalid response shape")
+        if total_size > 0:
+            return True, records[0].get('Id')
         return False, None
     except Exception as e:
         logger.error(f"Error checking duplicate in Salesforce for monitorUCID {monitor_ucid}: {str(e)[:200]}")
-        return False, None
+        raise SalesforceDuplicateCheckError(
+            f"Could not verify whether monitorUCID {monitor_ucid} already exists in Salesforce"
+        ) from e
 
 
 def should_skip_existing_salesforce_record(file_key, json_data):
@@ -4140,9 +4401,13 @@ def should_skip_existing_salesforce_record(file_key, json_data):
         return True
     except BatchPauseRequested:
         raise
+    except SalesforceDuplicateCheckError:
+        raise
     except Exception as e:
-        logger.warning(f"[PREFLIGHT] Duplicate check failed for {file_key}; continuing with processing: {str(e)[:200]}")
-        return False
+        logger.warning(f"[PREFLIGHT] Duplicate check failed for {file_key}: {str(e)[:200]}")
+        raise SalesforceDuplicateCheckError(
+            f"Could not verify whether {file_key} already exists in Salesforce"
+        ) from e
 
 
 def push_to_salesforce(data, file_key):
@@ -4189,9 +4454,17 @@ def push_to_salesforce(data, file_key):
         if input_payload.get(field):
             payload_to_send[field] = clean_salesforce_text_value(input_payload.get(field))
     
-    # Add monitorUcid__c
-    if input_payload.get("monitorUCID"):
-        payload_to_send["monitorUcid__c"] = input_payload["monitorUCID"]
+    # Add a single canonical monitorUcid__c value and drop legacy aliases before pushing.
+    monitor_ucid = normalize_monitor_ucid(
+        input_payload.get("monitorUcid__c")
+        or input_payload.get("monitorUCID")
+        or input_payload.get("monitorUcid")
+        or input_payload.get("monitor_ucid")
+    )
+    if monitor_ucid:
+        payload_to_send["monitorUcid__c"] = monitor_ucid
+    for alias in ("monitorUCID", "monitorUcid", "monitor_ucid"):
+        payload_to_send.pop(alias, None)
 
     # Add transcript fields
     transcription_data = input_payload.get("call_transcription", {})
@@ -4396,6 +4669,10 @@ def push_to_salesforce(data, file_key):
     except BatchPauseRequested:
         release_push_attempt(file_key, success=False, monitor_ucid=monitor_ucid)
         return 'paused'
+    except SalesforceDuplicateCheckError as e:
+        release_push_attempt(file_key, success=False, monitor_ucid=monitor_ucid)
+        logger.error(f"[PUSH BLOCKED] {file_key} because duplicate status could not be confirmed: {e}")
+        return 'duplicate_check_failed'
     except (requests.RequestException, ValueError) as e:
         total_dur = time.time() - push_start
         with push_stats_lock:
@@ -4422,10 +4699,9 @@ def verify_salesforce_record(salesforce_id, expected_payload, token):
         logger.warning("[VERIFY] No Salesforce ID provided to verify")
         return
 
-    # Parse Salesforce API URL to get base URL
-    base_url = SALESFORCE_API_URL
-    if "/services/data/" in base_url:
-        base_url = base_url.split("/services/data/")[0]
+    # Parse Salesforce API URL to get the instance base URL,
+    # not the Apex REST endpoint path that may be configured in SALESFORCE_API_URL.
+    base_url = get_salesforce_instance_base_url(SALESFORCE_API_URL)
 
     # Query the record
     query_fields = ", ".join(SALESFORCE_OUTPUT_FIELDS)
@@ -4493,6 +4769,76 @@ def rate_limited_salesforce_call(*args, **kwargs):
 # BATCH PROCESSING
 # ============================================================
 
+def is_dns_resolution_error(error):
+    """
+    Detect if an exception is a DNS resolution error (specifically for iam.cloud.ibm.com).
+    Returns True if the error matches the pattern of DNS failure for IBM Cloud IAM.
+    """
+    error_str = str(error).lower()
+    # Check for DNS resolution error patterns
+    dns_patterns = [
+        'nameresolutionerror',
+        'failed to resolve',
+        'iam.cloud.ibm.com',
+        'getaddrinfo failed',
+    ]
+    return any(pattern in error_str for pattern in dns_patterns)
+
+
+def add_to_dns_retry_queue(file_key):
+    """Add a file to the DNS retry queue for later reprocessing."""
+    global dns_retry_queue
+    with dns_retry_lock:
+        # Avoid duplicates
+        if file_key not in dns_retry_queue:
+            dns_retry_queue.append(file_key)
+            logger.info(f"[DNS RETRY] Added {file_key} to retry queue (queue size: {len(dns_retry_queue)})")
+
+
+def process_dns_retry_queue():
+    """Process files from the DNS retry queue."""
+    global dns_retry_queue
+    retry_count = 0
+    
+    with dns_retry_lock:
+        retry_files = list(dns_retry_queue)
+        dns_retry_queue.clear()
+    
+    if not retry_files:
+        return 0
+    
+    logger.info(f"[DNS RETRY] Processing {len(retry_files)} files from DNS retry queue")
+    
+    for file_key in retry_files:
+        if CANCEL_PROCESSING or PAUSE_PROCESSING:
+            # Put remaining files back
+            with dns_retry_lock:
+                dns_retry_queue.extend(retry_files[retry_count:])
+            break
+        
+        try:
+            logger.info(f"[DNS RETRY] Reprocessing {file_key} (after DNS recovery)")
+            file_key_result, push_status, errors = process_single_json(file_key)
+            
+            if push_status in ('pushed', 'already_pushed'):
+                logger.info(f"[DNS RETRY SUCCESS] {file_key} successfully processed after retry")
+                retry_count += 1
+            elif push_status == 'push_in_progress':
+                # Put back in queue if still in progress
+                with dns_retry_lock:
+                    dns_retry_queue.append(file_key)
+            else:
+                logger.warning(f"[DNS RETRY] {file_key} failed with status {push_status}: {errors}")
+        except Exception as e:
+            logger.error(f"[DNS RETRY] Error reprocessing {file_key}: {e}")
+            # Put back in queue for another attempt
+            with dns_retry_lock:
+                dns_retry_queue.append(file_key)
+    
+    return retry_count
+
+
+
 def process_single_json(file_key):
     logger.info(f"Processing JSON file: {file_key}")
     try:
@@ -4501,10 +4847,17 @@ def process_single_json(file_key):
         if not json_data:
             logger.error(f"Failed to retrieve JSON data from COS for {file_key}")
             return file_key, 'failed', ["Failed to retrieve JSON data from COS"]
+        tagged_records = lookup_lead_opportunity_tags(json_data)
+        if not has_lead_opportunity_tag(tagged_records):
+            return file_key, 'skipped_untagged', [
+                "No matching Lead or Opportunity record found in the configured Presto report."
+            ]
         if should_skip_existing_salesforce_record(file_key, json_data):
             return file_key, 'already_pushed', []
 
-        errors, separated, insights, callquality, transcript, customer_details, call_to_action = process_audio_from_cos(file_key)
+        errors, separated, insights, callquality, transcript, customer_details, call_to_action = process_audio_from_cos(
+            file_key, tagged_records=tagged_records
+        )
 
         logger.warning(f"[EXTRACTION RESULTS] {file_key} | transcript:{len(transcript) if transcript else 0} chars | insights:{bool(insights)} | quality:{bool(callquality)} | errors:{errors}")
 
@@ -4515,7 +4868,16 @@ def process_single_json(file_key):
         transcript_length = len(transcript) if transcript else 0
         logger.debug(f"[FILE DETAILS] {file_key} | transcript={transcript_length} chars | insights={bool(insights)} | actions={len(call_to_action) if call_to_action else 0}")
 
-        json_str  = create_json_output(file_key, transcript, insights, callquality, separated, customer_details, call_to_action)
+        json_str  = create_json_output(
+            file_key,
+            transcript,
+            insights,
+            callquality,
+            separated,
+            customer_details,
+            call_to_action,
+            tagged_records=tagged_records
+        )
 
         # Read back the saved file to get the fully enriched payload
         # (create_json_output writes enrichment to disk; reading it back
@@ -4548,6 +4910,8 @@ def process_single_json(file_key):
             return file_key, 'missing_audio_url', []
         elif push_status == 'already_pushed':
             return file_key, 'already_pushed', []
+        elif push_status == 'duplicate_check_failed':
+            return file_key, 'duplicate_check_failed', ["Could not verify duplicate status in Salesforce; nothing was pushed"]
         elif push_status == 'push_in_progress':
             return file_key, 'push_in_progress', []
         elif push_status == 'out_of_range':
@@ -4564,17 +4928,34 @@ def process_single_json(file_key):
         else:
             return file_key, 'failed', ["Failed to push to Salesforce"]
 
+    except BatchCancelRequested:
+        raise
+    except UntaggedRecordSkipped as e:
+        return file_key, 'skipped_untagged', [str(e)]
     except BatchPauseRequested as e:
         logger.info(str(e))
         return file_key, 'paused', [str(e)]
+    except SalesforceDuplicateCheckError as e:
+        logger.error(f"[DUPLICATE CHECK BLOCKED] {file_key}: {e}")
+        return file_key, 'duplicate_check_failed', [str(e)]
     except Exception as e:
-        logger.error(f"Error processing {file_key}: {e}")
-        return file_key, 'failed', [str(e)]
+        error_msg = str(e)
+        logger.error(f"Error processing {file_key}: {error_msg}")
+        
+        # Check if this is a DNS resolution error for IBM Cloud IAM
+        if is_dns_resolution_error(e):
+            logger.warning(
+                f"[DNS ERROR] {file_key} failed with DNS resolution error. "
+                f"Will retry later: {error_msg[:150]}"
+            )
+            return file_key, 'dns_error', [error_msg]
+        
+        return file_key, 'failed', [error_msg]
 
 
 def process_and_push_all_jsons(max_workers=4, batch_size=100):
     global PAUSE_PROCESSING, CANCEL_PROCESSING, BATCH_PROCESSING_COMPLETED, BATCH_PUSH_LIMIT_REACHED, batch_thread
-    processed_files, failed_files, pushed_files, current_batch_start, total_files = set(), [], set(), 0, 0
+    processed_files, failed_files, pushed_files, skipped_files, current_batch_start, total_files = set(), [], set(), [], 0, 0
 
     if not batch_run_lock.acquire(blocking=False):
         logger.warning("Batch processing already running; skipping duplicate start")
@@ -4588,11 +4969,21 @@ def process_and_push_all_jsons(max_workers=4, batch_size=100):
             logger.warning("No JSON files found to process")
             return
 
-        processed_files, failed_files, pushed_files, pushed_monitor_ucids, current_batch_start, total_files = load_batch_state()
-        processed_files, failed_files, pushed_files = filter_batch_state_to_current_window(
-            processed_files, failed_files, pushed_files, cos_files
+        global dns_retry_queue
+        processed_files, failed_files, pushed_files, pushed_monitor_ucids, current_batch_start, total_files, dns_retry_queue_items, skipped_files = load_batch_state()
+        processed_files, failed_files, pushed_files, skipped_files = filter_batch_state_to_current_window(
+            processed_files, failed_files, pushed_files, skipped_files, cos_files
         )
         sync_pushed_file_registry(pushed_files, pushed_monitor_ucids)
+        
+        # Restore DNS retry queue from saved state
+        with dns_retry_lock:
+            dns_retry_queue.clear()
+            dns_retry_queue.extend(dns_retry_queue_items or [])
+        
+        if dns_retry_queue:
+            logger.info(f"[DNS RETRY] Loaded {len(dns_retry_queue)} files from previous DNS retry queue")
+        
         total_files = len(cos_files)
 
         if not processed_files:
@@ -4608,19 +4999,19 @@ def process_and_push_all_jsons(max_workers=4, batch_size=100):
         for batch_start in range(current_batch_start, total_files, batch_size):
             if run_pushed >= BATCH_PUSH_LIMIT:
                 BATCH_PUSH_LIMIT_REACHED = True
-                save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files)
+                save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files, list(dns_retry_queue))
                 logger.info(f"[BATCH LIMIT] Stopped automatically after {run_pushed} successful pushes")
                 return
 
             if CANCEL_PROCESSING:
                 logger.info(f"Cancel requested at batch start {batch_start}")
-                save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files)
+                save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files, list(dns_retry_queue))
                 CANCEL_PROCESSING = False
                 return
 
             if PAUSE_PROCESSING:
                 logger.info(f"Pausing at batch start {batch_start}")
-                save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files)
+                save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files, list(dns_retry_queue))
                 PAUSE_PROCESSING = False
                 return
 
@@ -4684,6 +5075,20 @@ def process_and_push_all_jsons(max_workers=4, batch_size=100):
                                 total_processed += 1
                                 processed_files.add(file_key)
                                 persist_processed_file(file_key)
+                            elif push_status == 'skipped_untagged':
+                                total_processed += 1
+                                processed_files.add(file_key)
+                                reason = errors[0] if errors else "No matching Lead or Opportunity record."
+                                skipped_files = [
+                                    entry for entry in skipped_files
+                                    if not isinstance(entry, dict) or entry.get('file') != file_key
+                                ]
+                                skipped_files.append({'file': file_key, 'reason': reason})
+                                persist_skipped_file(file_key, reason)
+                            elif push_status == 'dns_error':
+                                # DNS error - add to retry queue instead of failing
+                                logger.warning(f"[DNS ERROR HANDLER] Queueing {file_key} for retry: {errors}")
+                                add_to_dns_retry_queue(file_key)
                             elif push_status == 'push_in_progress':
                                 continue
                             elif push_status == 'paused':
@@ -4701,19 +5106,19 @@ def process_and_push_all_jsons(max_workers=4, batch_size=100):
                             persist_processed_file(file_key, errors=[str(e)])
 
                     if CANCEL_PROCESSING and not pending:
-                        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files)
+                        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files, list(dns_retry_queue))
                         CANCEL_PROCESSING = False
                         logger.info("✓ BATCH PROCESSING CANCELLED")
                         return
 
                     if push_status == 'paused':
-                        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files)
+                        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files, list(dns_retry_queue))
                         PAUSE_PROCESSING = False
                         return
 
                     if run_pushed >= BATCH_PUSH_LIMIT:
                         BATCH_PUSH_LIMIT_REACHED = True
-                        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files)
+                        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files, list(dns_retry_queue))
                         logger.info(f"[BATCH LIMIT] Stopped automatically after {run_pushed} successful pushes")
                         return
 
@@ -4727,20 +5132,30 @@ def process_and_push_all_jsons(max_workers=4, batch_size=100):
                         with push_stats_lock:
                             current_pushed = push_stats['successful_pushes']
                         logger.info(f"[BATCH PROGRESS] Processed={total_processed}/{total_files} Pushed={current_pushed}")
-                        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files)
+                        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files, list(dns_retry_queue))
 
                 if PAUSE_PROCESSING and not pending:
-                    save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files)
+                    save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), batch_start, total_files, list(dns_retry_queue))
                     PAUSE_PROCESSING = False
                     return
 
             next_batch_start = min(batch_start + batch_size, total_files)
-            save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), next_batch_start, total_files)
+            save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), next_batch_start, total_files, list(dns_retry_queue))
             time.sleep(1)
 
-        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), total_files, total_files)
+        # ============================================================
+        # PROCESS DNS RETRY QUEUE
+        # ============================================================
+        if dns_retry_queue:
+            logger.info(f"[DNS RETRY] Starting DNS retry processing for {len(dns_retry_queue)} files")
+            retry_successful = process_dns_retry_queue()
+            logger.info(f"[DNS RETRY COMPLETE] {retry_successful} files successfully retried")
+            total_pushed += retry_successful
+            run_pushed += retry_successful
+
+        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), total_files, total_files, list(dns_retry_queue))
         elapsed = time.time() - start_time
-        logger.info(f"[BATCH COMPLETE] elapsed={elapsed:.2f}s processed={total_processed} pushed={total_pushed} failed={len(failed_files)}")
+        logger.info(f"[BATCH COMPLETE] elapsed={elapsed:.2f}s processed={total_processed} pushed={total_pushed} failed={len(failed_files)} dns_retry_pending={len(dns_retry_queue)}")
 
         with push_stats_lock:
             logger.info(f"[FINAL STATS] successful={push_stats['successful_pushes']} failed={push_stats['failed_pushes']}")
@@ -4757,11 +5172,11 @@ def process_and_push_all_jsons(max_workers=4, batch_size=100):
 
     except BatchCancelRequested:
         logger.info("✓ BATCH PROCESSING CANCELLED")
-        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), current_batch_start, total_files)
+        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), current_batch_start, total_files, list(dns_retry_queue))
         CANCEL_PROCESSING = False
     except Exception as e:
         logger.error(f"Unexpected error in batch processing: {e}")
-        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), current_batch_start, total_files)
+        save_batch_state(processed_files, failed_files, pushed_files, pushed_monitor_registry or set(), current_batch_start, total_files, list(dns_retry_queue))
     finally:
         batch_thread = None
         batch_run_lock.release()
@@ -4796,7 +5211,25 @@ def index():
         selected_file = request.form.get('selected_file')
         if selected_file and selected_file in cos_json_files:
             logger.info(f"Processing selected file: {selected_file}")
-            errors, separated, insights, callquality, transcript, customer_details, call_to_action = process_audio_from_cos(selected_file)
+            was_untagged_skipped = False
+            tagged_records = None
+            try:
+                source_json = get_json_from_cos(COS_BUCKET, selected_file)
+                tagged_records = (
+                    lookup_lead_opportunity_tags(source_json) if source_json else None
+                )
+                if tagged_records is not None and not has_lead_opportunity_tag(tagged_records):
+                    raise UntaggedRecordSkipped(
+                        "No matching Lead or Opportunity record found in the configured Presto report."
+                    )
+                errors, separated, insights, callquality, transcript, customer_details, call_to_action = process_audio_from_cos(
+                    selected_file, tagged_records=tagged_records
+                )
+            except UntaggedRecordSkipped as exc:
+                errors = [str(exc)]
+                was_untagged_skipped = True
+            except Exception as exc:
+                errors = [str(exc)]
             if not errors:
                 os.makedirs('temp', exist_ok=True)
                 session['last_processed'] = selected_file
@@ -4817,7 +5250,8 @@ def index():
                     callquality=callquality,
                     separated=separated,
                     customer_details=customer_details,
-                    call_to_action=call_to_action
+                    call_to_action=call_to_action,
+                    tagged_records=tagged_records
                 )
                 
                 return render_template(
@@ -4841,10 +5275,19 @@ def index():
                     'index.html',
                     json_files=cos_json_files,
                     selected_file=selected_file,
-                    call_transcript="Error processing file",
+                    call_transcript=(
+                        "Skipped before transcription: no matching Lead or Opportunity."
+                        if was_untagged_skipped else "Error processing file"
+                    ),
                     transcript_lines=[],
-                    call_insights=["Error processing file"],
-                    call_quality={"rating": FORCED_CALL_RATING, "reasons": ["Error processing file"]},
+                    call_insights=[
+                        "Skipped because no matching Lead or Opportunity was found."
+                        if was_untagged_skipped else "Error processing file"
+                    ],
+                    call_quality={
+                        "rating": FORCED_CALL_RATING,
+                        "reasons": [errors[0] if was_untagged_skipped else "Error processing file"]
+                    },
                     call_to_action=FORCED_CALL_TO_ACTION_ITEMS.copy(),
                     errors=errors,
                     recent_pushes=recent_pushes,
@@ -4904,6 +5347,14 @@ def api_process_and_push():
         monitor_ucid = get_monitor_ucid(json_data)
         uui = get_uui(json_data)
         audio_url    = json_data.get('AudioFile', '').strip()
+        tagged_records = lookup_lead_opportunity_tags(json_data)
+        if not has_lead_opportunity_tag(tagged_records):
+            return jsonify({
+                "status": "skipped_untagged",
+                "message": "No matching Lead or Opportunity record found in the configured Presto report; transcription and push were skipped.",
+                "push_status": "skipped_untagged",
+                "monitorUCID": monitor_ucid
+            }), 200
 
         if should_skip_existing_salesforce_record(file_key, json_data):
             return jsonify({
@@ -4924,7 +5375,7 @@ def api_process_and_push():
                 json_data=json_data,
                 source="api_process_and_push:no_audio"
             )
-            response = enrich_response_with_lead_opportunity(response, json_data)
+            response.update(tagged_records)
             logger.warning(f"[PROCESS & PUSH] {file_key} - No audio URL")
             return jsonify({
                 "status": "missing_audio_url",
@@ -4946,7 +5397,7 @@ def api_process_and_push():
                 json_data=json_data,
                 source="api_process_and_push:short_duration"
             )
-            response = enrich_response_with_lead_opportunity(response, json_data)
+            response.update(tagged_records)
             logger.warning(f"[PROCESS & PUSH] {file_key} - Call too short ({duration_seconds}s)")
             return jsonify({
                 "status": "short_duration",
@@ -4955,7 +5406,9 @@ def api_process_and_push():
             }), 200
 
         # Extract transcript, insights, etc.
-        errors, separated, insights, callquality, transcript, customer_details, call_to_action = process_audio_from_cos(file_key)
+        errors, separated, insights, callquality, transcript, customer_details, call_to_action = process_audio_from_cos(
+            file_key, tagged_records=tagged_records
+        )
         if errors:
             logger.error(f"[PROCESS & PUSH] {file_key} extraction failed: {errors}")
             return jsonify({
@@ -4976,7 +5429,7 @@ def api_process_and_push():
             source="api_process_and_push"
         )
 
-        response = enrich_response_with_lead_opportunity(response, json_data)
+        response.update(tagged_records)
 
         logger.info(f"[PROCESS & PUSH] Processing complete for {file_key}, proceeding to push")
 
@@ -4989,6 +5442,7 @@ def api_process_and_push():
             'short_duration':  {"status": "short_duration", "message": "Call too short; not pushed"},
             'missing_audio_url': {"status": "missing_audio_url", "message": "No audio URL available; not pushed"},
             'already_pushed':  {"status": "already_pushed", "message": "Already pushed to Salesforce"},
+            'duplicate_check_failed': {"status": "duplicate_check_failed", "message": "Could not verify duplicate status in Salesforce; nothing was pushed"},
             'push_in_progress': {"status": "push_in_progress", "message": "Push already in progress"},
             'out_of_range':    {"status": "out_of_range", "message": "File outside date window"},
             'apex_limit_error': {"status": "apex_limit_error", "message": "Salesforce Apex error: 'Too many query rows: 50001' in "
@@ -5000,8 +5454,15 @@ def api_process_and_push():
         result["data"] = response
         result["push_status"] = push_status
 
-        return jsonify(result), (200 if push_status == 'pushed' else 400)
+        status_code = 200 if push_status == 'pushed' else (503 if push_status == 'duplicate_check_failed' else 400)
+        return jsonify(result), status_code
 
+    except SalesforceDuplicateCheckError as e:
+        logger.error(f"[PROCESS & PUSH BLOCKED] Duplicate status could not be confirmed: {e}")
+        return jsonify({
+            "status": "duplicate_check_failed",
+            "message": "Could not verify duplicate status in Salesforce; nothing was pushed"
+        }), 503
     except Exception as e:
         logger.error(f"Exception in api_process_and_push: {str(e)}", exc_info=True)
         return jsonify({
@@ -5030,6 +5491,13 @@ def api_process():
         monitor_ucid = get_monitor_ucid(json_data)
         uui = get_uui(json_data)
         audio_url    = json_data.get('AudioFile', '').strip()
+        tagged_records = lookup_lead_opportunity_tags(json_data)
+        if not has_lead_opportunity_tag(tagged_records):
+            return jsonify({
+                "status": "skipped_untagged",
+                "message": "No matching Lead or Opportunity record found in the configured Presto report; transcription was skipped.",
+                "monitorUCID": monitor_ucid
+            }), 200
 
         transcript = ""
         separated = ""
@@ -5055,7 +5523,9 @@ def api_process():
             callquality_val = "Not processed due to short duration"
             call_to_action = FORCED_CALL_TO_ACTION_ITEMS.copy()
         else:
-            errors, separated, insights, callquality_val, transcript, customer_details, call_to_action = process_audio_from_cos(file_key)
+            errors, separated, insights, callquality_val, transcript, customer_details, call_to_action = process_audio_from_cos(
+                file_key, tagged_records=tagged_records
+            )
             if errors:
                 return jsonify({"error": errors[0], "status": "failed"}), 400
             try:
@@ -5064,7 +5534,7 @@ def api_process():
                 insight_summary = "Error: Could not extract summary"
                 sentiment = "Error: Could not extract sentiment"
 
-        opportunity_id, lead_id = _extract_salesforce_link_ids(json_data)
+        opportunity_id, lead_id = extract_salesforce_link_ids(tagged_records)
 
         # Parse call quality for rating and reasons
         rating_data = parse_call_quality(callquality_val)
@@ -5077,6 +5547,7 @@ def api_process():
         # Build the response in the requested structure
         response = {
             "monitorUCID": monitor_ucid,
+            **tagged_records,
             "call_transcription": {
                 "separated_transcript": separated
             },
@@ -5188,9 +5659,18 @@ def push_to_salesforce_route():
         with open(json_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
 
-        if not (isinstance(data.get('opportunity'), dict) or isinstance(data.get('lead'), dict)):
-            json_data = get_json_from_cos(COS_BUCKET, file_key)
-            data = enrich_response_with_lead_opportunity(data, json_data)
+        json_data = get_json_from_cos(COS_BUCKET, file_key)
+        if not json_data:
+            flash("Could not retrieve the source record from COS; nothing was pushed.", "danger")
+            return redirect(url_for('index'))
+        tagged_records = lookup_lead_opportunity_tags(json_data)
+        if not has_lead_opportunity_tag(tagged_records):
+            flash(
+                "No matching Lead or Opportunity record was found in the configured Presto report; nothing was pushed.",
+                "warning"
+            )
+            return redirect(url_for('index'))
+        data.update(tagged_records)
 
         push_status = push_to_salesforce(data, file_key)
         messages = {
@@ -5198,6 +5678,7 @@ def push_to_salesforce_route():
             'short_duration':  ("This call is 15 seconds or shorter; not pushed.", "info"),
             'missing_audio_url':("No audio URL available; not pushed.", "info"),
             'already_pushed':  ("Already pushed to Salesforce. Duplicate skipped.", "info"),
+            'duplicate_check_failed': ("Could not verify duplicate status in Salesforce. Nothing was pushed; try again later.", "danger"),
             'push_in_progress':("Push already in progress. Duplicate skipped.", "warning"),
             'out_of_range':    ("File is outside the allowed date window; not pushed.", "warning"),
             'apex_limit_error':("Salesforce error: Apex hit a 'Too many query rows' limit "
@@ -5217,7 +5698,7 @@ def push_to_salesforce_route():
 @app.route('/status', methods=['GET'])
 def status():
     try:
-        processed_files, failed_files, pushed_files, pushed_monitor_ucids, current_batch_start, total_files = load_batch_state(log_loaded=False)
+        processed_files, failed_files, pushed_files, pushed_monitor_ucids, current_batch_start, total_files, dns_retry_queue_items, skipped_files = load_batch_state(log_loaded=False)
         push_stats_snapshot, recent_pushes = _get_recent_pushes_for_ui()
         completion_message = ""
         if BATCH_PROCESSING_COMPLETED and total_files > 0 and current_batch_start >= total_files:
@@ -5229,6 +5710,8 @@ def status():
             "processed":            len(processed_files),
             "pushed":               len(pushed_files),
             "failed":               len(failed_files),
+            "skipped_untagged":     len(skipped_files),
+            "dns_retry_pending":    len(dns_retry_queue_items or []),
             "total":                total_files,
             "current_batch_start":  current_batch_start,
             "is_paused":            PAUSE_PROCESSING,

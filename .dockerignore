@@ -1,0 +1,13 @@
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.env
+temp/
+*.log
+.git
+.gitignore
+main_1.py
+main_2.py
+j.py
+batch_state.json
