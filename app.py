@@ -30,13 +30,13 @@ except ImportError:
 from threading import Thread, Lock
 import ssl
 import urllib3
+import secrets
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 load_dotenv()
 
 REQUIRED_ENV_VARS = [
-    'FLASK_SECRET_KEY',
     'COS_API_KEY',
     'COS_SERVICE_INSTANCE_ID',
     'COS_ENDPOINT',
@@ -87,7 +87,6 @@ for var in REQUIRED_ENV_VARS:
     if not os.getenv(var):
         logger.error(f"Missing required environment variable: {var}")
 
-FLASK_SECRET_KEY              = os.getenv('FLASK_SECRET_KEY')
 COS_API_KEY                   = os.getenv('COS_API_KEY')
 COS_SERVICE_INSTANCE_ID       = os.getenv('COS_SERVICE_INSTANCE_ID')
 COS_ENDPOINT                  = os.getenv('COS_ENDPOINT')
@@ -180,7 +179,7 @@ try:
     WATSONX_TOKEN_CACHE_SECONDS = max(60, int(os.getenv('WATSONX_TOKEN_CACHE_SECONDS', '3300')))
 except ValueError:
     WATSONX_TOKEN_CACHE_SECONDS = 3300
-#commnet
+# Comment
 try:
     SALESFORCE_TOKEN_CACHE_SECONDS = max(60, int(os.getenv('SALESFORCE_TOKEN_CACHE_SECONDS', '3300')))
 except ValueError:
@@ -1068,7 +1067,7 @@ def has_lead_opportunity_tag(tagged_records):
 # ============================================================
 
 app = Flask(__name__)
-app.secret_key = FLASK_SECRET_KEY or 'fallback-secret-key-for-dev'
+app.secret_key = secrets.token_hex(32)
 
 
 def enforce_request_gap(channel_name, gap_seconds=OUTBOUND_REQUEST_GAP_SECONDS):
@@ -2408,6 +2407,45 @@ def build_insight_points(insight_summary, sentiment):
     return points or ["No insights available"]
 
 
+def normalize_sentiment(value):
+    if not isinstance(value, str):
+        return "Unknown"
+    normalized = value.strip().lower()
+    if normalized.startswith("positive") or normalized in ("good", "happy", "satisfied", "satisfied"):
+        return "Positive"
+    if normalized.startswith("negative") or normalized in ("bad", "angry", "frustrated", "dissatisfied"):
+        return "Negative"
+    if normalized.startswith("neutral") or normalized in ("mixed", "enquiry", "inquiry"):
+        return "Neutral"
+    return "Unknown"
+
+
+def infer_sentiment_from_transcript(transcript):
+    if not isinstance(transcript, str):
+        return "Neutral"
+
+    text = re.sub(r'\s+', ' ', transcript.lower())
+    positive_patterns = (
+        r'\b(thank|thanks|thankyou|thank you|great|good|excellent|happy|satisfied|resolved|appreciate|helpful|pleased)\b',
+        r'\b(acha|accha|achha|badhiya|shukriya|dhanyavad|khush|santusht|resolve ho gaya|theek hai)\b',
+        r'(बहुत अच्छा|धन्यवाद|खुश|संतुष्ट|समस्या.*हल|ठीक है)'
+    )
+    negative_patterns = (
+        r'\b(angry|frustrat(ed|ion)?|upset|disappoint(ed|ment)?|bad|poor|terrible|worst|complaint|unhappy|cancel|refund|issue|problem)\b',
+        r'\b(naraz|pareshan|pareshaan|nakhush|gussa|samadaya|problem|complaint|refund|cancel|nahi hua|solve nahi)\b',
+        r'(खराब|नाराज़|परेशान|गुस्सा|नाखुश|समस्या|शिकायत|रिफंड|समाधान नहीं)'
+    )
+
+    positive_score = sum(len(re.findall(pattern, text)) for pattern in positive_patterns)
+    negative_score = sum(len(re.findall(pattern, text)) for pattern in negative_patterns)
+
+    if positive_score > negative_score and positive_score - negative_score >= 1:
+        return "Positive"
+    if negative_score > positive_score and negative_score - positive_score >= 1:
+        return "Negative"
+    return "Neutral"
+
+
 def ensure_list(value, fallback):
     if isinstance(value, list):
         return value if value else list(fallback)
@@ -2449,6 +2487,11 @@ def build_analysis_payload(
 ):
     try:
         insight_summary, sentiment = insights
+        sentiment = normalize_sentiment(sentiment)
+        if sentiment == "Unknown":
+            sentiment = infer_sentiment_from_transcript(
+                separated if isinstance(separated, str) else transcript
+            )
     except (TypeError, ValueError):
         insight_summary = "Error: Could not extract summary"
         sentiment = "Error: Could not extract sentiment"
@@ -4071,8 +4114,28 @@ def Getinsights(trans):
     summaries  = [r[0] for r in results if r]
     sentiments = [r[1] for r in results if r]
     combined_summary   = " ".join(s for s in summaries if s and "Error" not in s) or "No insights available"
-    valid_sentiments   = [s for s in sentiments if s in ["Positive", "Negative", "Neutral"]]
-    combined_sentiment = max(set(valid_sentiments), key=valid_sentiments.count) if valid_sentiments else "Unknown"
+    valid_sentiments = [
+        normalize_sentiment(sentiment)
+        for sentiment in sentiments
+        if normalize_sentiment(sentiment) != "Unknown"
+    ]
+    model_score = sum(
+        1 if sentiment == "Positive" else -1 if sentiment == "Negative" else 0
+        for sentiment in valid_sentiments
+    )
+
+    if model_score > 0:
+        combined_sentiment = "Positive"
+    elif model_score < 0:
+        combined_sentiment = "Negative"
+    else:
+        combined_sentiment = infer_sentiment_from_transcript(trans)
+
+        if combined_sentiment == "Neutral" and valid_sentiments:
+            combined_sentiment = max(
+                set(valid_sentiments),
+                key=valid_sentiments.count
+            )
     return [combined_summary, combined_sentiment]
 
 
@@ -5530,9 +5593,16 @@ def api_process():
                 return jsonify({"error": errors[0], "status": "failed"}), 400
             try:
                 insight_summary, sentiment = insights
+                sentiment = normalize_sentiment(sentiment)
+                if sentiment == "Unknown":
+                    sentiment = infer_sentiment_from_transcript(
+                        separated if isinstance(separated, str) else transcript
+                    )
             except (TypeError, ValueError):
                 insight_summary = "Error: Could not extract summary"
-                sentiment = "Error: Could not extract sentiment"
+                sentiment = infer_sentiment_from_transcript(
+                    separated if isinstance(separated, str) else transcript
+                )
 
         opportunity_id, lead_id = extract_salesforce_link_ids(tagged_records)
 
@@ -5701,10 +5771,10 @@ def status():
         processed_files, failed_files, pushed_files, pushed_monitor_ucids, current_batch_start, total_files, dns_retry_queue_items, skipped_files = load_batch_state(log_loaded=False)
         push_stats_snapshot, recent_pushes = _get_recent_pushes_for_ui()
         completion_message = ""
-        if BATCH_PROCESSING_COMPLETED and total_files > 0 and current_batch_start >= total_files:
-            completion_message = f"✓ All batch processing completed! {len(pushed_files)} files pushed."
-        elif BATCH_PUSH_LIMIT_REACHED:
+        if BATCH_PUSH_LIMIT_REACHED:
             completion_message = f"Batch stopped automatically after {BATCH_PUSH_LIMIT} successful pushes."
+        elif BATCH_PROCESSING_COMPLETED and total_files > 0 and current_batch_start >= total_files:
+            completion_message = f"✓ All batch processing completed! {len(pushed_files)} files pushed."
         return jsonify({
             "status":               "success",
             "processed":            len(processed_files),
