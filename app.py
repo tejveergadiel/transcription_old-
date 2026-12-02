@@ -1176,7 +1176,6 @@ push_stats = {
 FORCED_CALL_RATING          = os.getenv('FORCED_CALL_RATING', 'Unknown')
 FORCED_CALL_TO_ACTION_TEXT  = "No action items identified."
 FORCED_CALL_TO_ACTION_ITEMS = [FORCED_CALL_TO_ACTION_TEXT]
-SHORT_CALL_TRANSCRIPT       = "Call is less than 15 sec"
 
 # ============================================================
 # FILE / PATH HELPERS
@@ -1903,7 +1902,10 @@ def download_audio_file(audio_url, monitor_ucid='Unknown'):
 # ============================================================
 
 def blind_text_response(text):
-    return len(text) > 50
+    if not isinstance(text, str):
+        return False
+    normalized = re.sub(r'\s+', ' ', text).strip()
+    return len(normalized) >= 10
 
 
 def _fix_mojibake_text(text):
@@ -2002,6 +2004,26 @@ def normalize_transcript_payload(transcript):
     return _decode_escaped_text(transcript)
 
 
+def is_usable_transcript(transcript):
+    if not isinstance(transcript, str):
+        return False
+    cleaned = format_transcript_for_storage(transcript)
+    normalized = re.sub(r'[\s\W_]+', ' ', cleaned, flags=re.UNICODE).strip()
+    if len(normalized) < 3:
+        return False
+    lowered = normalized.lower()
+    placeholders = {
+        'no transcription available',
+        'no audio url is available',
+        'call is less than 15 sec',
+        'text',
+        'missing text',
+        'no text',
+        'no response'
+    }
+    return lowered not in placeholders
+
+
 def _normalize_transcript_line(line):
     line = (line or "").strip()
     if not line:
@@ -2028,6 +2050,7 @@ def clean_transcript_lines(transcript):
     seen_signatures = set()
     current_speaker = None
     current_text = []
+    plain_text = []
 
     def flush_current():
         nonlocal current_speaker, current_text
@@ -2065,8 +2088,13 @@ def clean_transcript_lines(transcript):
             current_text = [text] if text else []
         elif current_speaker and line not in {"[Text]", "[Missing text]", "(No text)", "(No response)"}:
             current_text.append(line)
+        elif line not in {"[Text]", "[Missing text]", "(No text)", "(No response)"}:
+            plain_text.append(line)
 
     flush_current()
+    if plain_text:
+        plain_lines = [{'speaker': 'Transcript', 'text': text} for text in plain_text]
+        cleaned_lines = plain_lines + cleaned_lines
     return cleaned_lines
 
 
@@ -2141,54 +2169,116 @@ def _is_low_info_text(text):
     ))
 
 
-def estimate_call_rating(transcript, request_text="", action_text="", reasons=None, model_rating=None):
-    reasons = reasons or []
+def _call_rating_evidence(transcript):
     normalized_transcript = normalize_transcript_payload(transcript)
     cleaned_lines = clean_transcript_lines(normalized_transcript)
     transcript_text = '\n'.join(f"{i['speaker']}: {i['text']}" for i in cleaned_lines) if cleaned_lines else normalized_transcript
-
-    transcript_lower = re.sub(r'\s+', ' ', transcript_text).lower()
-    combined_text = " ".join(p for p in [
-        transcript_lower,
-        (request_text or "").lower(),
-        (action_text or "").lower(),
-        " ".join(reasons).lower()
-    ] if p)
-
     meaningful_turns = [i for i in cleaned_lines if not _is_low_info_text(i.get("text"))]
-    if not meaningful_turns:
-        return 1.0
+    text = re.sub(r'\s+', ' ', transcript_text).lower()
+    unresolved_matches = list(re.finditer(
+        r'\b(unresolved|not resolved|not fixed|could not|unable to|not able to|'
+        r'cannot resolve|cannot fix|still waiting|no response|not received|'
+        r'didn.t receive|did not receive|problem remains)\b|'
+        r'(समाधान नहीं|नहीं मिला|नहीं हुआ|अब तक नहीं)',
+        text
+    ))
+    resolution_text = re.sub(
+        r'\b(?:not|never|didn.t|did not|hasn.t|haven.t|could not|unable to)\s+'
+        r'(?:yet\s+)?(?:resolved|fixed|completed|processed|confirmed|approved|'
+        r'delivered|received|successfully)\b',
+        lambda match: ' ' * len(match.group(0)),
+        text
+    )
+    resolution_matches = list(re.finditer(
+        r'\b(resolved|fixed|completed|processed|confirmed|approved|delivered|'
+        r'received|issue is closed|problem solved|successfully)\b|'
+        r'\b(ho gaya|ho gya|mil gaya|mil gya|kar diya|solve ho gaya)\b|'
+        r'(समाधान हो गया|मिल गया|पूरा हो गया|ठीक हो गया)',
+        resolution_text
+    ))
+    last_unresolved = unresolved_matches[-1].start() if unresolved_matches else -1
+    last_resolution = resolution_matches[-1].start() if resolution_matches else -1
+    unresolved = last_unresolved >= last_resolution and last_unresolved >= 0
+    resolution = last_resolution > last_unresolved
+    follow_up = bool(re.search(
+        r'\b(follow[- ]?up|call back|callback|will call|scheduled|visit arranged|'
+        r'we.ll contact|we will contact)\b|'
+        r'\b(dobara call|baad mein call|wapas call|kal call)\b|'
+        r'(बाद में कॉल|फिर से कॉल|कल कॉल)',
+        text
+    ))
+    dissatisfaction = bool(re.search(
+        r'\b(frustrat\w*|angry|upset|disappoint\w*|unhappy|complaint|poor service|'
+        r'worst|fed up|not satisfied|very bad)\b|'
+        r'\b(pareshan|pareshaan|naraz|naraaz|gussa|nakhush)\b|'
+        r'(परेशान|नाराज़|गुस्सा|नाखुश|शिकायत)',
+        text
+    ))
+    empathy = bool(re.search(
+        r'\b(apolog\w*|sorry|understand your|we understand|thank you for waiting|'
+        r'we appreciate)\b|'
+        r'\b(maafi|khed|samajh sakta|samajh sakte)\b|'
+        r'(माफ़ी|क्षमा|समझ सकता|समझते हैं)',
+        text
+    ))
+    has_agent_response = any(
+        turn for turn in meaningful_turns
+        if turn.get("speaker", "").lower() == "agent"
+    )
+    has_customer_response = any(
+        turn for turn in meaningful_turns
+        if turn.get("speaker", "").lower() == "customer"
+    )
+    return {
+        "meaningful": bool(meaningful_turns),
+        "unresolved": unresolved,
+        "resolution": resolution,
+        "follow_up": follow_up,
+        "dissatisfaction": dissatisfaction,
+        "empathy": empathy,
+        "has_agent_response": has_agent_response,
+        "has_customer_response": has_customer_response
+    }
 
-    score = 5.5
-    if len(meaningful_turns) <= 2:
-        score -= 1.0
-    elif len(meaningful_turns) >= 8:
+
+def estimate_call_rating(transcript, request_text="", action_text="", reasons=None, model_rating=None):
+    evidence = _call_rating_evidence(transcript)
+    if not evidence["meaningful"]:
+        return 5.0
+
+    score = 5.0
+    if evidence["resolution"] and not evidence["unresolved"]:
+        score += 2.0
+    elif evidence["unresolved"]:
+        score -= 1.5
+    if evidence["follow_up"]:
         score += 0.5
-
-    if re.search(r'\b(resolved|fixed|completed|processed|closed|confirmed|approved|done|sorted)\b', combined_text):
-        score += 2.5
-    elif re.search(r'\b(scheduled|arranged|follow[- ]?up|call back|callback|connect later|will call|will follow up)\b', combined_text):
-        score += 0.8
-
-    if re.search(r'\b(apolog(?:y|ize|ised|ized)?|sorry|understand|sure|okay|thank you|thanks)\b', combined_text):
-        score += 0.5
-    if re.search(r'\b(request|requirement|need|want|inquiry|issue|problem|complaint)\b', combined_text):
-        score += 0.4
-    if re.search(r'\b(unresolved|could not|unable|not able|no response|not reachable|unclear|incomplete|insufficient context)\b', combined_text):
-        score -= 1.8
-    if re.search(r'\b(frustrat|angry|upset|busy|hold|wait|multiple calls|repeated calls|hello hello|no one spoke)\b', combined_text):
-        score -= 1.2
-    if re.search(r'\b(call back|callback|follow[- ]?up)\b', combined_text) and not re.search(r'\b(resolved|fixed|completed|processed|closed|done|sorted)\b', combined_text):
-        score -= 0.8
-    if re.search(r'\b(no specific request identified|no specific agent action identified|no request identified|no action identified)\b', combined_text):
-        score -= 0.4
-    if re.search(r'\b(incomplete transcript|insufficient context|unclear resolution|lack of clear communication)\b', " ".join(reasons).lower()):
+    if evidence["dissatisfaction"]:
         score -= 1.0
-
-    if model_rating is not None:
-        score = (score * 0.8) + (model_rating * 0.2)
+    if evidence["empathy"]:
+        score += 0.5
+    if evidence["has_customer_response"] and not evidence["has_agent_response"]:
+        score -= 1.0
 
     return round(max(0.0, min(10.0, score)), 1)
+
+
+def build_call_rating_reasons(transcript):
+    evidence = _call_rating_evidence(transcript)
+    reasons = []
+    if evidence["resolution"] and not evidence["unresolved"]:
+        reasons.append("The transcript explicitly indicates the issue or request was resolved.")
+    if evidence["unresolved"]:
+        reasons.append("The transcript indicates the issue remained unresolved or the customer was still waiting.")
+    if evidence["follow_up"]:
+        reasons.append("A follow-up or callback is explicitly mentioned in the transcript.")
+    if evidence["dissatisfaction"]:
+        reasons.append("The transcript contains an explicit expression of dissatisfaction.")
+    if evidence["empathy"]:
+        reasons.append("The transcript includes an explicit apology or expression of understanding.")
+    if evidence["has_customer_response"] and not evidence["has_agent_response"]:
+        reasons.append("A customer statement is present, but no agent response is identified.")
+    return reasons or ["The transcript does not contain a clear outcome signal; a neutral baseline was used."]
 
 
 def parse_call_quality(callquality):
@@ -2344,14 +2434,40 @@ def _fallback_call_to_action_items(transcript):
     return actions
 
 
-def build_request_points(callquality, action_items):
+def build_request_points(callquality, action_items, transcript=None):
     rating_data = parse_call_quality(callquality)
     points = []
+    customer_request_pattern = (
+        r'\b(need|want|looking for|please|can you|could you|when|where|how much|'
+        r'price|cost|available|call me|send me|share|help|issue|problem|refund|'
+        r'status|book|visit|interested)\b|'
+        r'\b(chahiye|kar sakte|bataiye|bataye|kab|kahan|kitna|daam|kimat|'
+        r'madad|samasy|shikayat|wapas|call kijiye)\b|'
+        r'(चाहिए|कृपया|कब|कहाँ|कितना|कीमत|मदद|समस्या|शिकायत|वापस कॉल)'
+    )
+    transcript_requests = []
+    if isinstance(transcript, str):
+        for turn in clean_transcript_lines(transcript):
+            if (
+                turn.get("speaker", "").lower() == "customer"
+                and re.search(customer_request_pattern, turn.get("text", ""), re.IGNORECASE)
+            ):
+                request = re.sub(r'\s+', ' ', turn["text"]).strip()
+                if len(request) > 240:
+                    request = request[:237].rsplit(" ", 1)[0] + "..."
+                transcript_requests.append(f"Customer request (transcript): {request}")
+
+    points.extend(transcript_requests)
     request_text = (rating_data.get("request") or "").strip()
-    if request_text and "no specific" not in request_text.lower() and "no request" not in request_text.lower():
+    if (
+        not transcript_requests
+        and request_text
+        and "no specific" not in request_text.lower()
+        and "no request" not in request_text.lower()
+    ):
         points.append(f"Customer request: {request_text}")
 
-    for item in action_items or []:
+    for item in ([] if transcript_requests else (action_items or [])):
         cleaned = re.sub(r'\s+', ' ', str(item)).strip(" .")
         if not cleaned:
             continue
@@ -2372,7 +2488,7 @@ def build_request_points(callquality, action_items):
         if key not in seen:
             seen.add(key)
             deduped.append(point)
-    return deduped or ["No specific customer request identified."]
+    return deduped or ["No specific customer request identified in the transcript."]
 
 
 def _split_text_to_bullets(text):
@@ -2685,6 +2801,7 @@ def clean_salesforce_text_value(value):
 
 NO_TRANSCRIPT_PLACEHOLDER = "No transcription available"
 MISSING_AUDIO_TRANSCRIPT = "No audio URL is available"
+SHORT_CALL_TRANSCRIPT = "Call is 15 seconds or shorter"
 MISSING_AUDIO_REASON = "Not processed due to missing URL"
 
 
@@ -3222,6 +3339,25 @@ def should_skip_salesforce_push(data):
         )
     elif isinstance(transcript_block, str):
         transcript_text = transcript_block
+    if str(transcript_text).strip() in (MISSING_AUDIO_TRANSCRIPT, SHORT_CALL_TRANSCRIPT):
+        return True
+    return is_missing_audio_placeholder_payload(payload)
+
+
+def is_short_call_payload(data):
+    payload = data or {}
+    transcript_block = payload.get("call_transcription") or {}
+    transcript_text = payload.get("Separated_Transcript__c") or payload.get("Transcript__c") or ""
+    if isinstance(transcript_block, dict):
+        transcript_text = (
+            transcript_block.get("separated_transcript")
+            or transcript_block.get("separatedTranscript")
+            or transcript_block.get("raw_transcript")
+            or transcript_block.get("rawTranscript")
+            or transcript_text
+        )
+    elif isinstance(transcript_block, str):
+        transcript_text = transcript_block
     return str(transcript_text).strip() == SHORT_CALL_TRANSCRIPT
 
 
@@ -3455,14 +3591,24 @@ def process_audio_from_cos(file_key, tagged_records=None):
             create_json_output(file_key, transcript, ["Not processed due to missing URL", "Unknown"], "Not processed due to missing URL", transcript, None, None, tagged_records=tagged_records)
             return errors, transcript, ["Not processed due to missing URL", "Unknown"], "Not processed due to missing URL", transcript, None, None
 
-        duration_str     = json_data.get('CallDuration', '00:00:00')
-        duration_seconds = parse_call_duration(duration_str)
-
+        duration_seconds = parse_call_duration(json_data.get('CallDuration', '00:00:00'))
         if duration_seconds <= 15:
-            logger.info(f"File {file_key} has duration <= 15 seconds ({duration_seconds}s)")
-            transcript = "Call is less than 15 sec"
-            create_json_output(file_key, transcript, ["Not processed due to short duration", "Unknown"], "Not processed due to short duration", transcript, None, None, tagged_records=tagged_records)
-            return errors, transcript, ["Not processed due to short duration", "Unknown"], "Not processed due to short duration", transcript, None, None
+            logger.info(f"File {file_key} has duration <= 15 seconds ({duration_seconds}s); skipping transcription")
+            transcript = SHORT_CALL_TRANSCRIPT
+            insights = ["Not processed due to short duration", "Unknown"]
+            callquality = "Not processed due to short duration"
+            call_to_action = FORCED_CALL_TO_ACTION_ITEMS.copy()
+            create_json_output(
+                file_key,
+                transcript,
+                insights,
+                callquality,
+                transcript,
+                {},
+                call_to_action,
+                tagged_records=tagged_records
+            )
+            return errors, transcript, insights, callquality, transcript, {}, call_to_action
 
         logger.info(f"Downloading audio from {audio_url}")
         filename = download_audio_file(audio_url, monitor_ucid)
@@ -3471,13 +3617,31 @@ def process_audio_from_cos(file_key, tagged_records=None):
             errors.append("Failed to download audio file.")
             return errors, None, None, None, None, None, None
 
-        assisto_result = process_audio_with_assisto(filename, json_data.get('Apikey'), json_data)
-        _check_batch_pause(file_key, "transcription")
-        if assisto_result["status"] == "error":
-            errors.append(f"Assisto API error: {assisto_result['response']}")
+        assisto_result = None
+        transcript = None
+        for transcription_attempt in range(1, 3):
+            assisto_result = process_audio_with_assisto(filename, json_data.get('Apikey'), json_data)
+            _check_batch_pause(file_key, "transcription")
+            if assisto_result["status"] == "error":
+                errors.append(f"Assisto API error: {assisto_result['response']}")
+                return errors, None, None, None, None, None, None
+
+            candidate = assisto_result.get("transcription")
+            if isinstance(candidate, str) and is_usable_transcript(candidate):
+                transcript = format_transcript_for_storage(candidate)
+                break
+            if transcription_attempt == 1:
+                logger.warning(
+                    f"No usable transcript for {file_key} on attempt "
+                    f"{transcription_attempt}; retrying transcription"
+                )
+                time.sleep(2)
+
+        if not transcript:
+            errors.append("Assisto returned no usable transcript after 2 attempts.")
+            logger.warning(f"No usable transcription returned for {file_key}")
             return errors, None, None, None, None, None, None
 
-        transcript = assisto_result.get("transcription", "No transcription available.")
         logger.info(f"Assisto transcription length: {len(transcript)}")
 
         _check_batch_pause(file_key, "analysis scheduling")
@@ -3990,33 +4154,32 @@ def Getcallquality(trans):
     with ThreadPoolExecutor(max_workers=WATSONX_MAX_WORKERS) as executor:
         futures = [executor.submit(process_chunk_getcallquality, chunk, i, len(chunks)) for i, chunk in enumerate(chunks)]
         for future in futures:
-            chunk_index, result = future.result()
+            try:
+                chunk_index, result = future.result()
+            except Exception:
+                logger.exception("WatsonX call-quality chunk failed; continuing with transcript-based scoring")
+                continue
             quality_results[chunk_index] = result
             time.sleep(1)
 
     valid_results = [r for r in quality_results if r is not None]
     if not valid_results:
-        return "Error: No meaningful call quality results"
+        logger.warning("WatsonX returned no call-quality details; using transcript-based rating only")
 
-    reqs, actions, all_reasons, ratings = [], [], [], []
+    reqs, actions = [], []
     for r in valid_results:
         if r["request"] != "No request identified":
             reqs.append(r["request"])
         if r["action"] != "No action identified":
             actions.append(r["action"])
-        all_reasons.extend(r["reasons"])
-        rv = rating_text_to_float(r["rating"])
-        if rv is not None:
-            ratings.append(rv)
 
     combined_request = " ".join(reqs) or "No specific customer request identified"
     combined_action  = " ".join(actions) or "No specific action taken by agent"
-    unique_reasons   = list(dict.fromkeys(r for r in all_reasons if r != "No reason provided")) or ["No specific reason provided"]
-    model_avg        = round(sum(ratings) / len(ratings), 1) if ratings else None
-    estimated        = estimate_call_rating(trans, request_text=combined_request, action_text=combined_action, reasons=unique_reasons, model_rating=model_avg)
+    estimated        = estimate_call_rating(trans)
+    unique_reasons   = build_call_rating_reasons(trans)
     combined_rating  = f"{estimated:g}/10"
 
-    logger.info(f"Call rating estimated at {estimated:g}/10" + (f" (model avg {model_avg:g}/10)" if model_avg else ""))
+    logger.info(f"Transcript-based call rating: {estimated:g}/10")
 
     result_str = f"Add-on Request by Customer: {combined_request}\nAction Taken for the request: {combined_action}\nCall Rating: {combined_rating}"
     for reason in unique_reasons:
@@ -4500,9 +4663,12 @@ def push_to_salesforce(data, file_key):
     if should_skip_salesforce_push(input_payload):
         if is_missing_audio_payload(input_payload):
             logger.info(f"[PUSH SKIP] {file_key} has no audio URL placeholder data; not pushing")
-        else:
-            logger.info(f"[PUSH SKIP] {file_key} is a short call; not pushing")
-        return 'short_duration'
+            return 'missing_audio_url'
+        if is_short_call_payload(input_payload):
+            logger.info(f"[PUSH SKIP] {file_key} is 15 seconds or shorter; not pushing")
+            return 'short_duration'
+        logger.info(f"[PUSH SKIP] {file_key} has unusable transcript; not pushing")
+        return 'validation_failed'
 
     # ============================================================
     # BUILD PAYLOAD
@@ -4623,9 +4789,12 @@ def push_to_salesforce(data, file_key):
     if should_skip_salesforce_push(payload_to_send):
         if is_missing_audio_payload(payload_to_send):
             logger.info(f"[PUSH SKIP] {file_key} has no audio URL placeholder data; not pushing")
-        else:
-            logger.info(f"[PUSH SKIP] {file_key} is a short call; not pushing")
-        return 'short_duration'
+            return 'missing_audio_url'
+        if is_short_call_payload(payload_to_send):
+            logger.info(f"[PUSH SKIP] {file_key} is 15 seconds or shorter; not pushing")
+            return 'short_duration'
+        logger.info(f"[PUSH SKIP] {file_key} has unusable transcript; not pushing")
+        return 'validation_failed'
 
     monitor_ucid = payload_to_send.get("monitorUcid__c") or "Unknown"
     reservation = reserve_push_attempt(file_key, monitor_ucid=monitor_ucid)
@@ -4924,7 +5093,10 @@ def process_single_json(file_key):
 
         logger.warning(f"[EXTRACTION RESULTS] {file_key} | transcript:{len(transcript) if transcript else 0} chars | insights:{bool(insights)} | quality:{bool(callquality)} | errors:{errors}")
 
-        if errors or (not transcript and transcript not in ["No audio URL is available", "Call is less than 15 sec"]):
+        if errors or (
+            not transcript
+            and transcript != "No audio URL is available"
+        ):
             logger.error(f"Failed to process {file_key}: {errors or 'No valid transcript'}")
             return file_key, False, errors or ["No valid transcript"]
 
@@ -5134,7 +5306,7 @@ def process_and_push_all_jsons(max_workers=4, batch_size=100):
                                 if push_status == 'pushed':
                                     total_pushed += 1
                                     run_pushed += 1
-                            elif push_status in ('short_duration', 'missing_audio_url'):
+                            elif push_status in ('short_duration', 'missing_audio_url', 'validation_failed'):
                                 total_processed += 1
                                 processed_files.add(file_key)
                                 persist_processed_file(file_key)
@@ -5303,7 +5475,11 @@ def index():
                 call_quality     = parse_call_quality(callquality)
                 transcript_lines = clean_transcript_lines(call_transcript)
                 action_items     = clean_call_to_action_items(call_to_action)
-                request_points   = build_request_points(callquality, action_items)
+                request_points   = build_request_points(
+                    callquality,
+                    action_items,
+                    transcript=separated if separated else transcript
+                )
                 
                 # Create temp JSON output file for Salesforce push
                 create_json_output(
@@ -5451,20 +5627,21 @@ def api_process_and_push():
         if duration_seconds <= 15:
             response = build_analysis_payload(
                 file_key=file_key,
-                transcript="Call is less than 15 sec",
+                transcript=SHORT_CALL_TRANSCRIPT,
                 insights=["Not processed due to short duration", "Unknown"],
                 callquality="Not processed due to short duration",
-                separated="Call is less than 15 sec",
+                separated=SHORT_CALL_TRANSCRIPT,
                 customer_details={},
                 call_to_action=FORCED_CALL_TO_ACTION_ITEMS.copy(),
                 json_data=json_data,
                 source="api_process_and_push:short_duration"
             )
             response.update(tagged_records)
-            logger.warning(f"[PROCESS & PUSH] {file_key} - Call too short ({duration_seconds}s)")
+            logger.info(f"[PROCESS & PUSH] {file_key} - Call duration {duration_seconds}s; transcription and push skipped")
             return jsonify({
                 "status": "short_duration",
-                "message": f"Call duration {duration_seconds}s is less than 15 seconds",
+                "message": f"Call duration {duration_seconds}s is 15 seconds or shorter; not transcribed or pushed",
+                "push_status": "short_duration",
                 "data": response
             }), 200
 
@@ -5501,8 +5678,8 @@ def api_process_and_push():
 
         status_messages = {
             'pushed':          {"status": "success", "message": "Successfully processed and pushed to Salesforce"},
-            'validation_failed': {"status": "validation_failed", "message": "Payload validation failed - missing enrichment fields"},
-            'short_duration':  {"status": "short_duration", "message": "Call too short; not pushed"},
+            'validation_failed': {"status": "validation_failed", "message": "Transcript or payload validation failed"},
+            'short_duration': {"status": "short_duration", "message": "Call is 15 seconds or shorter; not transcribed or pushed"},
             'missing_audio_url': {"status": "missing_audio_url", "message": "No audio URL available; not pushed"},
             'already_pushed':  {"status": "already_pushed", "message": "Already pushed to Salesforce"},
             'duplicate_check_failed': {"status": "duplicate_check_failed", "message": "Could not verify duplicate status in Salesforce; nothing was pushed"},
@@ -5517,7 +5694,7 @@ def api_process_and_push():
         result["data"] = response
         result["push_status"] = push_status
 
-        status_code = 200 if push_status == 'pushed' else (503 if push_status == 'duplicate_check_failed' else 400)
+        status_code = 200 if push_status in ('pushed', 'short_duration') else (503 if push_status == 'duplicate_check_failed' else 400)
         return jsonify(result), status_code
 
     except SalesforceDuplicateCheckError as e:
@@ -5571,6 +5748,7 @@ def api_process():
         call_to_action = []
         opportunity_id = None
 
+        processing_status = "processed"
         if not audio_url or not urllib.parse.urlparse(audio_url).scheme:
             transcript = "No audio URL is available"
             separated = "No audio URL is available"
@@ -5578,13 +5756,15 @@ def api_process():
             sentiment = "Unknown"
             callquality_val = "Not processed due to missing URL"
             call_to_action = FORCED_CALL_TO_ACTION_ITEMS.copy()
+            processing_status = "missing_audio_url"
         elif parse_call_duration(json_data.get('CallDuration', '00:00:00')) <= 15:
-            transcript = "Call is less than 15 sec"
-            separated = "Call is less than 15 sec"
+            transcript = SHORT_CALL_TRANSCRIPT
+            separated = SHORT_CALL_TRANSCRIPT
             insight_summary = "Not processed due to short duration"
             sentiment = "Unknown"
             callquality_val = "Not processed due to short duration"
             call_to_action = FORCED_CALL_TO_ACTION_ITEMS.copy()
+            processing_status = "short_duration"
         else:
             errors, separated, insights, callquality_val, transcript, customer_details, call_to_action = process_audio_from_cos(
                 file_key, tagged_records=tagged_records
@@ -5612,10 +5792,15 @@ def api_process():
         reasons = ensure_list(rating_data.get("reasons", []), [])
 
         # Build call_to_action
-        final_call_to_action = build_request_points(callquality_val, call_to_action)
+        final_call_to_action = build_request_points(
+            callquality_val,
+            call_to_action,
+            transcript=separated if separated else transcript
+        )
 
         # Build the response in the requested structure
         response = {
+            "status": processing_status,
             "monitorUCID": monitor_ucid,
             **tagged_records,
             "call_transcription": {
@@ -5745,7 +5930,7 @@ def push_to_salesforce_route():
         push_status = push_to_salesforce(data, file_key)
         messages = {
             'pushed':          ("Successfully pushed data to Salesforce.", "success"),
-            'short_duration':  ("This call is 15 seconds or shorter; not pushed.", "info"),
+            'short_duration':  ("Call is 15 seconds or shorter; Salesforce push skipped.", "info"),
             'missing_audio_url':("No audio URL available; not pushed.", "info"),
             'already_pushed':  ("Already pushed to Salesforce. Duplicate skipped.", "info"),
             'duplicate_check_failed': ("Could not verify duplicate status in Salesforce. Nothing was pushed; try again later.", "danger"),
